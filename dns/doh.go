@@ -36,9 +36,9 @@ const (
 	// connections in HTTP transport.
 	transportDefaultIdleConnTimeout = 5 * time.Minute
 
-	dialTimeout        = 10 * time.Second
+	dialTimeout = 10 * time.Second
 
-	maxElapsedTime  = time.Second * 30
+	maxElapsedTime = time.Second * 30
 )
 
 var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
@@ -107,6 +107,9 @@ func (doh *dnsOverHTTPS) Address() string {
 }
 
 func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	// Keep the finalizer from closing the transport before the last request ends.
+	defer runtime.KeepAlive(doh)
+
 	// Quote from https://www.rfc-editor.org/rfc/rfc8484.html:
 	// In order to maximize HTTP cache friendliness, DoH clients using media
 	// formats that include the ID field from the DNS message header, such
@@ -385,12 +388,14 @@ func (doh *dnsOverHTTPS) createClient(ctx context.Context) (*http.Client, error)
 func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripper, err error) {
 	// http.Transport dials in a context detached from the request, so a dial
 	// that the query has given up on must still end on its own.
+	// A cached transport must not retain its owner through a dial callback.
+	dialer := doh.dialer
 	transport := &http.Transport{
 		DisableCompression: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 			defer cancel()
-			return doh.dialer.DialContext(ctx, network, addr)
+			return dialer.DialContext(ctx, network, addr)
 		},
 		IdleConnTimeout:     transportDefaultIdleConnTimeout,
 		TLSHandshakeTimeout: dialTimeout,
@@ -520,6 +525,7 @@ func (doh *dnsOverHTTPS) createTransportH3(
 		return nil, err
 	}
 
+	dialer, host := doh.dialer, doh.url.Host
 	rt := &http3.Transport{
 		Dial: func(
 			ctx context.Context,
@@ -530,7 +536,7 @@ func (doh *dnsOverHTTPS) createTransportH3(
 			tlsCfg *tls.Config,
 			cfg *quic.Config,
 		) (c *quic.Conn, err error) {
-			return doh.dialQuic(ctx, addr, tlsCfg, cfg)
+			return dialDoHQUIC(ctx, dialer, host, addr, tlsCfg, cfg)
 		},
 		DisableCompression: true,
 		TLSClientConfig:    tlsConfig,
@@ -540,7 +546,7 @@ func (doh *dnsOverHTTPS) createTransportH3(
 	return &http3Transport{baseTransport: rt}, nil
 }
 
-func (doh *dnsOverHTTPS) dialQuic(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+func dialDoHQUIC(ctx context.Context, dialer *dnsDialer, serverHost, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 	ip, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -553,7 +559,7 @@ func (doh *dnsOverHTTPS) dialQuic(ctx context.Context, addr string, tlsCfg *tls.
 		IP:   net.ParseIP(ip),
 		Port: portInt,
 	}
-	packetConn, err := doh.dialer.ListenPacket(ctx, "udp", addr)
+	packetConn, err := dialer.ListenPacket(ctx, "udp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -561,11 +567,11 @@ func (doh *dnsOverHTTPS) dialQuic(ctx context.Context, addr string, tlsCfg *tls.
 	transport.SetCreatedConn(true) // auto close conn
 	transport.SetSingleUse(true)   // auto close transport
 	tlsCfg = tlsCfg.Clone()
-	if host, _, err := net.SplitHostPort(doh.url.Host); err == nil {
+	if host, _, err := net.SplitHostPort(serverHost); err == nil {
 		tlsCfg.ServerName = host
 	} else {
 		// It's ok if net.SplitHostPort returns an error - it could be a hostname/IP address without a port.
-		tlsCfg.ServerName = doh.url.Host
+		tlsCfg.ServerName = serverHost
 	}
 	quicConn, err := transport.DialEarly(ctx, &udpAddr, tlsCfg, cfg)
 	if err != nil {
@@ -641,7 +647,7 @@ func (doh *dnsOverHTTPS) probeH3(
 // We run probeQUIC and probeTLS in parallel and see which one is faster.
 func (doh *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, ch chan error) {
 	startTime := time.Now()
-	conn, err := doh.dialQuic(ctx, addr, tlsConfig, doh.getQUICConfig())
+	conn, err := dialDoHQUIC(ctx, doh.dialer, doh.url.Host, addr, tlsConfig, doh.getQUICConfig())
 	if err != nil {
 		ch <- fmt.Errorf("opening QUIC connection to %s: %w", doh.Address(), err)
 		return

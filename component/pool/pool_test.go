@@ -2,6 +2,9 @@ package pool
 
 import (
 	"context"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,4 +73,46 @@ func TestPool_MaxAge(t *testing.T) {
 	time.Sleep(time.Millisecond * 22)
 	elm, _ = pool.Get()
 	assert.Equal(t, 1, elm)
+}
+
+func TestCloseDuringFactory(t *testing.T) {
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	evicted := make(chan int, 1)
+	p := New(func(context.Context) (int, error) {
+		close(started)
+		<-finish
+		return 1, nil
+	}, WithEvict(func(item int) { evicted <- item }))
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Get()
+		done <- err
+	}()
+	<-started
+	p.Close()
+	close(finish)
+	assert.ErrorIs(t, <-done, net.ErrClosed)
+	assert.Equal(t, 1, <-evicted)
+}
+
+func TestCloseDrainsAndRejectsReturns(t *testing.T) {
+	var evicted atomic.Int32
+	p := New(lg(), WithEvict(func(int) { evicted.Add(1) }))
+	p.Put(0)
+	var wg sync.WaitGroup
+	for i := 1; i <= 50; i++ {
+		wg.Add(1)
+		go func(item int) {
+			defer wg.Done()
+			p.Put(item)
+		}(i)
+	}
+	p.Close()
+	wg.Wait()
+	p.Close()
+	p.Put(51)
+	assert.Equal(t, int32(52), evicted.Load())
+	_, err := p.Get()
+	assert.ErrorIs(t, err, net.ErrClosed)
 }

@@ -17,11 +17,16 @@ import (
 )
 
 type Snell struct {
+	*snellDialer
+	pool *snell.Pool
+}
+
+// Keep the pool factory independent of the adapter that owns the pool.
+type snellDialer struct {
 	*Base
 	option          *SnellOption
 	psk             []byte
 	userKey         []byte
-	pool            *snell.Pool
 	obfsOption      *simpleObfsOption
 	shadowTLSOption *shadowtls.ShadowTLSOption
 	restlsConfig    *restls.Config
@@ -46,7 +51,14 @@ type SnellOption struct {
 	ClientFingerprint string         `proxy:"client-fingerprint,omitempty"`
 }
 
-func (s *Snell) streamConnContext(ctx context.Context, c net.Conn) (*snell.Snell, error) {
+func (s *Snell) Close() error {
+	if s.pool != nil {
+		s.pool.Close()
+	}
+	return nil
+}
+
+func (s *snellDialer) streamConnContext(ctx context.Context, c net.Conn) (*snell.Snell, error) {
 	var err error
 	switch s.obfsOption.Mode {
 	case "tls":
@@ -108,7 +120,7 @@ func (s *Snell) writeHeaderContext(ctx context.Context, c net.Conn, metadata *C.
 // DialContext implements C.ProxyAdapter
 func (s *Snell) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	if s.reuse {
-		c, err := s.pool.Get()
+		c, err := s.pool.GetContext(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -293,7 +305,7 @@ func NewSnell(option SnellOption) (*Snell, error) {
 		return nil, fmt.Errorf("snell %s mode is only supported on version 6", addr)
 	}
 
-	s := &Snell{
+	d := &snellDialer{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
 			Addr:         addr,
@@ -317,16 +329,17 @@ func NewSnell(option SnellOption) (*Snell, error) {
 		v6Mode:          v6Mode,
 		reuse:           reuse,
 	}
-	s.dialer = option.NewDialer(s.DialOptions())
+	d.dialer = option.NewDialer(d.DialOptions())
+	s := &Snell{snellDialer: d}
 
 	if s.reuse {
 		s.pool = snell.NewPool(func(ctx context.Context) (*snell.Snell, error) {
-			c, err := s.dialer.DialContext(ctx, "tcp", addr)
+			c, err := d.dialer.DialContext(ctx, "tcp", addr)
 			if err != nil {
 				return nil, err
 			}
 
-			sc, err := s.streamConnContext(ctx, c)
+			sc, err := d.streamConnContext(ctx, c)
 			if err != nil {
 				_ = c.Close()
 				return nil, err

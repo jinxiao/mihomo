@@ -42,12 +42,27 @@ jobs:
           VERSION: ${{ steps.build.outputs.version }}
           ASSET: ${{ steps.build.outputs.asset }}
         run: |
+          set -euo pipefail
           tag="mihomo-$VERSION"
+          created=false
           if gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
-            echo "Already published $tag"
-            exit 0
+            echo "Checking existing release $tag"
+          else
+            gh release create "$tag" "$ASSET" "$ASSET.sha256" \
+              --target "$GITHUB_SHA" --prerelease \
+              --title "Mihomo $VERSION · Linux amd64-v3" \
+              --notes "Linux amd64-v3 only. Built from $GITHUB_SHA with $(go env GOVERSION), with_gvisor and CGO_ENABLED=0."
+            created=true
           fi
-          gh release create "$tag" "$ASSET" "$ASSET.sha256" \
-            --target "$GITHUB_SHA" --prerelease \
-            --title "Mihomo $VERSION · Linux amd64-v3" \
-            --notes "Linux amd64-v3 only. Built from $GITHUB_SHA with $(go env GOVERSION), with_gvisor and CGO_ENABLED=0."
+
+          # A tag alone is insufficient. Verify both published assets on every run.
+          name=$(basename "$ASSET")
+          verify=$(mktemp -d)
+          gh release download "$tag" --dir "$verify" -p "$name" -p "$name.sha256"
+          if [[ $created == true ]]; then
+            cmp "$ASSET" "$verify/$name"
+            cmp "$ASSET.sha256" "$verify/$name.sha256"
+          fi
+          cd "$verify"
+          gzip -t "$name"
+          sha256sum "$name" | cmp - "$name.sha256"

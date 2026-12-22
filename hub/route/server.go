@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/metacubex/mihomo/ntp"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
+	"github.com/gobwas/ws"
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/cors"
 	"github.com/metacubex/chi/middleware"
@@ -499,12 +501,32 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var wsConn net.Conn
+	var peerClosed <-chan struct{}
 	if r.Header.Get("Upgrade") == "websocket" {
-		var err error
-		wsConn, _, err = wsUpgrade(r, w)
+		conn, rw, err := wsUpgrade(r, w)
+		if conn != nil {
+			defer conn.Close()
+		}
 		if err != nil {
 			return
 		}
+		wsConn = conn
+		// After hijacking, request cancellation no longer signals peer EOF.
+		done := make(chan struct{})
+		peerClosed = done
+		go func() {
+			defer close(done)
+			defer conn.Close() // also unblock any pending write
+			for {
+				header, err := ws.ReadHeader(rw.Reader)
+				if err != nil || header.OpCode == ws.OpClose {
+					return
+				}
+				if _, err = io.CopyN(io.Discard, rw.Reader, header.Length); err != nil {
+					return
+				}
+			}
+		}()
 	}
 
 	if wsConn == nil {
@@ -527,7 +549,18 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		close(ch)
 	}()
 
-	for logM := range ch {
+	for {
+		var logM log.Event
+		select {
+		case <-r.Context().Done():
+			return
+		case <-peerClosed:
+			return
+		case logM, ok = <-ch:
+			if !ok {
+				return
+			}
+		}
 		if logM.LogLevel < level {
 			continue
 		}

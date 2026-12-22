@@ -22,6 +22,10 @@ const (
 	poolConnClosed
 )
 
+func (p *Pool) Close() {
+	p.pool.Close()
+}
+
 func (p *Pool) Get() (net.Conn, error) {
 	return p.GetContext(context.Background())
 }

@@ -2,7 +2,9 @@ package pool
 
 import (
 	"context"
+	"net"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -36,66 +38,97 @@ func WithSize[T any](maxSize int) Option[T] {
 	}
 }
 
-// Pool is for GC, see New for detail
+// Pool owns the idle entries until Close or garbage collection.
 type Pool[T any] struct {
 	*pool[T]
 }
 
 type pool[T any] struct {
+	mu      sync.Mutex // protects ch, which is nil after Close
 	ch      chan *entry[T]
 	factory Factory[T]
 	evict   func(T)
 	maxAge  int64
 }
 
-func (p *pool[T]) GetContext(ctx context.Context) (T, error) {
-	now := time.Now()
+func (p *Pool[T]) GetContext(ctx context.Context) (T, error) {
+	defer runtime.KeepAlive(p)
+	var zero T
 	for {
+		p.mu.Lock()
+		if p.ch == nil {
+			p.mu.Unlock()
+			return zero, net.ErrClosed
+		}
 		select {
 		case item := <-p.ch:
-			elm := item
-			if p.maxAge != 0 && now.Sub(item.time).Milliseconds() > p.maxAge {
+			p.mu.Unlock()
+			if p.maxAge != 0 && time.Since(item.time).Milliseconds() > p.maxAge {
 				if p.evict != nil {
-					p.evict(elm.elm)
+					p.evict(item.elm)
 				}
 				continue
 			}
-
-			return elm.elm, nil
+			return item.elm, nil
 		default:
-			return p.factory(ctx)
+			p.mu.Unlock()
+			// A slow factory must not hold up Close.
+			elm, err := p.factory(ctx)
+			if err != nil {
+				return elm, err
+			}
+			p.mu.Lock()
+			closed := p.ch == nil
+			p.mu.Unlock()
+			if closed {
+				if p.evict != nil {
+					p.evict(elm)
+				}
+				return zero, net.ErrClosed
+			}
+			return elm, nil
 		}
 	}
 }
 
-func (p *pool[T]) Get() (T, error) {
+func (p *Pool[T]) Get() (T, error) {
 	return p.GetContext(context.Background())
 }
 
-func (p *pool[T]) Put(item T) {
-	e := &entry[T]{
-		elm:  item,
-		time: time.Now(),
-	}
-
+func (p *Pool[T]) Put(item T) {
+	defer runtime.KeepAlive(p)
+	p.mu.Lock()
 	select {
-	case p.ch <- e:
-		return
+	case p.ch <- &entry[T]{elm: item, time: time.Now()}:
+		p.mu.Unlock()
 	default:
-		// pool is full
+		p.mu.Unlock()
+		// Full or closed. Never invoke user callbacks under the lock.
 		if p.evict != nil {
 			p.evict(item)
 		}
+	}
+}
+
+// Close evicts idle entries. Borrowed entries are evicted when returned.
+func (p *Pool[T]) Close() {
+	p.mu.Lock()
+	ch := p.ch
+	p.ch = nil
+	p.mu.Unlock()
+	if ch == nil {
 		return
+	}
+	close(ch)
+	for item := range ch {
+		if p.evict != nil {
+			p.evict(item.elm)
+		}
 	}
 }
 
 func recycle[T any](p *Pool[T]) {
-	for item := range p.pool.ch {
-		if p.pool.evict != nil {
-			p.pool.evict(item.elm)
-		}
-	}
+	p.Close()
 }
 
 func New[T any](factory Factory[T], options ...Option[T]) *Pool[T] {

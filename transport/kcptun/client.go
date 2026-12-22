@@ -18,37 +18,54 @@ const Mode = "kcptun"
 type DialFn func(ctx context.Context) (net.PacketConn, net.Addr, error)
 
 type Client struct {
-	once   sync.Once
-	config Config
-	block  kcp.BlockCrypt
+	closeOnce sync.Once
+	config    Config
+	block     kcp.BlockCrypt
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	// Serialize session selection, but let Close interrupt an in-flight dial.
+	dialMu     sync.Mutex
+	connMu     sync.Mutex
+	cancelDial context.CancelFunc
+	closed     bool
+	muxes      []timedSession
+	rr         int
 
-	numconn uint16
-	muxes   []timedSession
-	rr      uint16
-	connMu  sync.Mutex
-
-	chScavenger chan timedSession
+	chScavenger   chan timedSession
+	scavengerDone chan struct{}
 }
 
 func NewClient(config Config) *Client {
 	config.FillDefaults()
-	block := config.NewBlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	return &Client{
-		config: config,
-		block:  block,
-		ctx:    ctx,
-		cancel: cancel,
-	}
+	return &Client{config: config, block: config.NewBlock()}
 }
 
 func (c *Client) Close() error {
-	c.cancel()
+	c.closeOnce.Do(func() {
+		c.connMu.Lock()
+		c.closed = true
+		if c.cancelDial != nil {
+			c.cancelDial()
+		}
+		muxes := c.muxes
+		c.muxes = nil
+		done := c.scavengerDone
+		if done != nil {
+			close(c.chScavenger)
+		}
+		c.connMu.Unlock()
+
+		if done != nil {
+			// With auto-expiry the scavenger owns all sessions, including
+			// replaced ones that have not yet reached their cleanup deadline.
+			<-done
+			return
+		}
+		for _, mux := range muxes {
+			if mux.session != nil {
+				_ = mux.session.Close()
+			}
+		}
+	})
 	return nil
 }
 
@@ -100,41 +117,60 @@ func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, er
 }
 
 func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, error) {
-	c.once.Do(func() {
-		// start scavenger if autoexpire is set
-		c.chScavenger = make(chan timedSession, 128)
-		if c.config.AutoExpire > 0 {
-			go scavenger(c.ctx, c.chScavenger, &c.config)
-		}
+	session, err := c.getSession(ctx, dial)
+	if err != nil {
+		return nil, err
+	}
+	return session.OpenStream()
+}
 
-		c.numconn = uint16(c.config.Conn)
-		c.muxes = make([]timedSession, c.config.Conn)
-		c.rr = uint16(0)
-	})
-
+func (c *Client) getSession(ctx context.Context, dial DialFn) (*smux.Session, error) {
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
 	c.connMu.Lock()
-	idx := c.rr % c.numconn
+	if c.closed {
+		c.connMu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if c.muxes == nil {
+		c.muxes = make([]timedSession, c.config.Conn)
+		if c.config.AutoExpire > 0 {
+			c.chScavenger = make(chan timedSession, 128)
+			c.scavengerDone = make(chan struct{})
+			go scavenger(c.chScavenger, &c.config, c.scavengerDone)
+		}
+	}
 
-	// do auto expiration && reconnection
-	if c.muxes[idx].session == nil || c.muxes[idx].session.IsClosed() ||
-		(c.config.AutoExpire > 0 && time.Now().After(c.muxes[idx].expiryDate)) {
-		var err error
-		c.muxes[idx].session, err = c.createConn(ctx, dial)
+	idx := c.rr
+	mux := c.muxes[idx]
+	if mux.session == nil || mux.session.IsClosed() ||
+		(c.config.AutoExpire > 0 && time.Now().After(mux.expiryDate)) {
+		dialCtx, cancel := context.WithCancel(ctx)
+		c.cancelDial = cancel
+		c.connMu.Unlock()
+		session, err := c.createConn(dialCtx, dial)
+		cancel()
+		c.connMu.Lock()
+		c.cancelDial = nil
 		if err != nil {
 			c.connMu.Unlock()
 			return nil, err
 		}
-		c.muxes[idx].expiryDate = time.Now().Add(time.Duration(c.config.AutoExpire) * time.Second)
-		if c.config.AutoExpire > 0 { // only when autoexpire set
-			c.chScavenger <- c.muxes[idx]
+		if c.closed {
+			c.connMu.Unlock()
+			_ = session.Close()
+			return nil, net.ErrClosed
 		}
 
+		mux = timedSession{session, time.Now().Add(time.Duration(c.config.AutoExpire) * time.Second)}
+		c.muxes[idx] = mux
+		if c.chScavenger != nil {
+			c.chScavenger <- mux
+		}
 	}
-	c.rr++
-	session := c.muxes[idx].session
+	c.rr = (idx + 1) % len(c.muxes)
 	c.connMu.Unlock()
-
-	return session.OpenStream()
+	return mux.session, nil
 }
 
 // timedSession is a wrapper for smux.Session with expiry date
@@ -144,13 +180,20 @@ type timedSession struct {
 }
 
 // scavenger goroutine is used to close expired sessions
-func scavenger(ctx context.Context, ch chan timedSession, config *Config) {
+func scavenger(ch <-chan timedSession, config *Config, done chan<- struct{}) {
+	defer close(done)
 	ticker := time.NewTicker(scavengePeriod * time.Second)
 	defer ticker.Stop()
 	var sessionList []timedSession
 	for {
 		select {
-		case item := <-ch:
+		case item, ok := <-ch:
+			if !ok {
+				for _, s := range sessionList {
+					_ = s.session.Close()
+				}
+				return
+			}
 			sessionList = append(sessionList, timedSession{
 				item.session,
 				item.expiryDate.Add(time.Duration(config.ScavengeTTL) * time.Second)})
@@ -168,8 +211,6 @@ func scavenger(ctx context.Context, ch chan timedSession, config *Config) {
 				}
 			}
 			sessionList = newList
-		case <-ctx.Done():
-			return
 		}
 	}
 }

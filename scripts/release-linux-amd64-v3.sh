@@ -15,7 +15,9 @@ mkdir -p output
 
 go test -mod=readonly -trimpath -tags with_gvisor -count=1 \
     ./common/pool ./common/queue ./common/utils ./component/trie \
-    ./component/fakeip ./component/sniffer ./listener/naive
+    ./component/fakeip ./component/sniffer ./listener/naive \
+    ./dns ./component/pool ./adapter/outbound ./transport/snell \
+    ./transport/tuic/... ./transport/kcptun ./hub/route
 
 # Only embed distribution Mozilla roots. Never ship local proxy or private CAs.
 ca=component/ca/ca-certificates.crt

@@ -63,6 +63,10 @@ func (t *clientImpl) SetLastVisited(last time.Time) {
 func (t *clientImpl) getQuicConn(ctx context.Context) (*quic.Conn, error) {
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
+	// A pool lookup may have raced with Close.
+	if t.closed.Load() {
+		return nil, types.ClientClosed
+	}
 	if t.quicConn != nil {
 		return t.quicConn, nil
 	}

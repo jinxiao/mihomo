@@ -22,9 +22,14 @@ import (
 )
 
 type Tuic struct {
+	*tuicDialer
+	client *tuic.PoolClient
+}
+
+// Pool clients may outlive the adapter. Their dial callback must not retain it.
+type tuicDialer struct {
 	*Base
 	option *TuicOption
-	client *tuic.PoolClient
 
 	quicConfig *quic.Config
 	tlsConfig  *tls.Config
@@ -110,7 +115,12 @@ func (t *Tuic) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_
 	return NewPacketConn(pc, t), nil
 }
 
-func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
+func (t *Tuic) Close() error {
+	t.client.Close()
+	return nil
+}
+
+func (t *tuicDialer) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
 	tlsConfig := t.tlsConfig
 	if t.echConfig != nil {
 		tlsConfig = tlsConfig.Clone()
@@ -245,7 +255,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		return nil, fmt.Errorf("tuic %s unknown udp over stream protocol version: %d", addr, option.UDPOverStreamVersion)
 	}
 
-	t := &Tuic{
+	d := &tuicDialer{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
 			Addr:         addr,
@@ -262,7 +272,8 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		tlsConfig:  tlsConfig,
 		echConfig:  echConfig,
 	}
-	t.dialer = option.NewDialer(t.DialOptions())
+	d.dialer = option.NewDialer(d.DialOptions())
+	t := &Tuic{tuicDialer: d}
 
 	clientMaxOpenStreams := int64(option.MaxOpenStreams)
 
@@ -286,7 +297,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 			MaxOpenStreams:        clientMaxOpenStreams,
 		}
 
-		t.client = tuic.NewPoolClientV4(clientOption, t.dial)
+		t.client = tuic.NewPoolClientV4(clientOption, d.dial)
 	} else {
 		maxUdpRelayPacketSize := option.MaxUdpRelayPacketSize
 		if maxUdpRelayPacketSize > tuic.MaxFragSizeV5 {
@@ -300,7 +311,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 			MaxOpenStreams:        clientMaxOpenStreams,
 		}
 
-		t.client = tuic.NewPoolClientV5(clientOption, t.dial)
+		t.client = tuic.NewPoolClientV5(clientOption, d.dial)
 	}
 
 	return t, nil
